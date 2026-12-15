@@ -46,6 +46,9 @@
 #define DREAM_DEC_HEVC 15U
 #define DREAM_DEC_VP9 16U
 #define DREAM_DEC_AVS2 17U
+#define DREAM_DEC_AV1 18U
+/* the AV1 decoder of S905X4 and later, as a module of the media drivers */
+#define DREAM_AV1_MODULE "/sys/module/amvdec_av1"
 
 struct dream_video_frame
 {
@@ -239,6 +242,11 @@ static int codec_to_dream(enum stbp_codec codec, struct dream_codec_info* info)
       info->decoder_format = DREAM_DEC_AVS2;
       info->stream_type = DREAM_STREAMTYPE_FROM_SYSINFO;
       return 0;
+    case STBP_CODEC_AV1:
+      /* no Enigma2 stream type exists for AV1: 24 is the GTX player's */
+      info->decoder_format = DREAM_DEC_AV1;
+      info->stream_type = 24;
+      return 0;
     default:
       return -1;
   }
@@ -404,6 +412,124 @@ static enum stbp_result prepare_vp9_packet(const uint8_t* data,
   return STBP_OK;
 }
 
+/* Length of the OBU at data (low overhead format, with its size field), 0 when
+ * there is none. */
+static size_t av1_obu_length(const uint8_t* data, size_t size)
+{
+  size_t header_size;
+  size_t payload = 0U;
+  unsigned int i;
+
+  if (size == 0U || (data[0] & 0x80U) != 0U || (data[0] & 0x02U) == 0U)
+    return 0U;
+  header_size = (data[0] & 0x04U) != 0U ? 2U : 1U;
+  for (i = 0U; i < 8U; ++i)
+  {
+    uint8_t byte;
+    if (header_size + i >= size)
+      return 0U;
+    byte = data[header_size + i];
+    payload |= (size_t)(byte & 0x7fU) << (7U * i);
+    if ((byte & 0x80U) == 0U)
+      break;
+  }
+  if (i == 8U || payload > size - header_size - i - 1U)
+    return 0U;
+  return header_size + i + 1U + payload;
+}
+
+/* Bytes the OBUs of data take as AMLV packets, 0 when they are not in low
+ * overhead format. */
+static size_t av1_framed_size(const uint8_t* data, size_t size)
+{
+  size_t total = 0U;
+  size_t pos = 0U;
+  while (pos < size)
+  {
+    const size_t length = av1_obu_length(data + pos, size - pos);
+    if (length == 0U || length > UINT32_MAX - 8U)
+      return 0U;
+    total += 16U + 4U + length;
+    pos += length;
+  }
+  return total;
+}
+
+/* Every OBU as its own AMLV packet, its size again in front as four LEB128
+ * bytes, the way the Amlogic V4L2 adapter (vdec_av1_if.c) feeds the decoder. */
+static size_t av1_write_framed(uint8_t* output, const uint8_t* data, size_t size)
+{
+  size_t cursor = 0U;
+  size_t pos = 0U;
+  while (pos < size)
+  {
+    const size_t length = av1_obu_length(data + pos, size - pos);
+    const uint32_t obu = (uint32_t)length + 4U;
+    write_vp9_amlv_header(output + cursor, obu);
+    cursor += 16U;
+    output[cursor++] = (uint8_t)((obu & 0x7fU) | 0x80U);
+    output[cursor++] = (uint8_t)(((obu >> 7U) & 0x7fU) | 0x80U);
+    output[cursor++] = (uint8_t)(((obu >> 14U) & 0x7fU) | 0x80U);
+    output[cursor++] = (uint8_t)((obu >> 21U) & 0x7fU);
+    memcpy(output + cursor, data + pos, length);
+    cursor += length;
+    pos += length;
+  }
+  return cursor;
+}
+
+static enum stbp_result prepare_av1_packet(struct dream_instance* instance,
+                                           const uint8_t* data,
+                                           size_t size,
+                                           uint8_t** output,
+                                           size_t* output_size)
+{
+  /* The decoder starts a picture at a temporal delimiter, which MP4 and
+   * Matroska leave out (IVF and transport streams carry it). */
+  static const uint8_t temporal_delimiter[] = {0x12U, 0x00U};
+  const uint8_t* config = NULL;
+  size_t config_size = 0U;
+  size_t delimiter_size = 0U;
+  size_t config_framed = 0U;
+  size_t data_framed;
+  size_t cursor = 0U;
+  uint8_t* prepared;
+
+  if (data == NULL || size == 0U)
+    return STBP_ERROR_INVALID_ARGUMENT;
+  data_framed = av1_framed_size(data, size);
+  if (data_framed == 0U)
+    return STBP_ERROR_UNSUPPORTED;
+  if (((data[0] >> 3U) & 0x0fU) != 2U)
+    delimiter_size = av1_framed_size(temporal_delimiter, sizeof(temporal_delimiter));
+  if (instance->send_codec_data && instance->codec_data_size != 0U)
+  {
+    /* av1C: four bytes of fields, then the configuration OBUs (sequence header) */
+    config = instance->codec_data;
+    config_size = instance->codec_data_size;
+    if (config[0] == 0x81U)
+    {
+      config = config_size > 4U ? config + 4U : NULL;
+      config_size = config_size > 4U ? config_size - 4U : 0U;
+    }
+    if (config != NULL)
+      config_framed = av1_framed_size(config, config_size);
+  }
+
+  prepared = (uint8_t*)malloc(delimiter_size + config_framed + data_framed);
+  if (prepared == NULL)
+    return STBP_ERROR_BACKEND;
+  if (delimiter_size != 0U)
+    cursor += av1_write_framed(prepared + cursor, temporal_delimiter, sizeof(temporal_delimiter));
+  if (config_framed != 0U)
+    cursor += av1_write_framed(prepared + cursor, config, config_size);
+  cursor += av1_write_framed(prepared + cursor, data, size);
+
+  *output = prepared;
+  *output_size = cursor;
+  return STBP_OK;
+}
+
 static enum stbp_result prepare_packet_locked(struct dream_instance* instance,
                                               const struct stbp_packet* packet,
                                               uint8_t** output,
@@ -424,6 +550,8 @@ static enum stbp_result prepare_packet_locked(struct dream_instance* instance,
 
   if (instance->codec == STBP_CODEC_VP9)
     return prepare_vp9_packet(data, size, output, output_size);
+  if (instance->codec == STBP_CODEC_AV1)
+    return prepare_av1_packet(instance, data, size, output, output_size);
 
   if (instance->codec == STBP_CODEC_H264)
   {
@@ -627,6 +755,8 @@ static enum stbp_result dream_probe(void* opaque, struct stbp_capabilities* capa
                              STBP_CODEC_BIT(STBP_CODEC_MJPEG) |
                              STBP_CODEC_BIT(STBP_CODEC_AVS) |
                              STBP_CODEC_BIT(STBP_CODEC_AVS2);
+  if (access(DREAM_AV1_MODULE, F_OK) == 0)
+    capabilities->codec_mask |= STBP_CODEC_BIT(STBP_CODEC_AV1);
   capabilities->feature_mask = STBP_FEATURE_PAUSE | STBP_FEATURE_VIDEO_RECT |
                                STBP_FEATURE_VISIBILITY |
                                STBP_FEATURE_PRESENTATION_CLOCK |
