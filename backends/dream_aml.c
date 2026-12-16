@@ -113,6 +113,7 @@ struct dream_instance
   uint64_t packets_dropped;
   int64_t last_pts_90k;
   int first_packet_logged;
+  int pause_pending;
   int clock_mode_configured;
   int video_only;
 };
@@ -854,6 +855,8 @@ static enum stbp_result dream_open(void* opaque,
   instance->last_pts_90k = STBP_PTS_NONE;
   instance->clock_mode_configured = 0;
   instance->video_only = 0;
+  instance->first_packet_logged = 0;
+  instance->pause_pending = 0;
   dream_log(instance, STBP_LOG_INFO,
             "Dream native decoder opened with direct amvideo output");
   result = STBP_OK;
@@ -864,6 +867,18 @@ failed:
 done:
   (void)pthread_mutex_unlock(&instance->mutex);
   return result;
+}
+
+static enum stbp_result set_paused_locked(struct dream_instance* instance, int paused)
+{
+  if (ioctl(instance->video_fd, paused ? VIDEO_FREEZE : VIDEO_CONTINUE, 0) < 0)
+  {
+    dream_log_errno(instance, STBP_LOG_ERROR,
+                    paused ? "VIDEO_FREEZE" : "VIDEO_CONTINUE");
+    return STBP_ERROR_IO;
+  }
+  instance->state = paused ? STBP_STATE_PAUSED : STBP_STATE_OPEN;
+  return STBP_OK;
 }
 
 static enum stbp_result dream_queue_packet(void* opaque, const struct stbp_packet* packet)
@@ -1013,6 +1028,11 @@ static enum stbp_result dream_queue_packet(void* opaque, const struct stbp_packe
     instance->first_packet_logged = 1;
   }
   result = STBP_OK;
+  if (instance->pause_pending)
+  {
+    instance->pause_pending = 0;
+    result = set_paused_locked(instance, 1);
+  }
 
 done:
   free(prepared);
@@ -1146,14 +1166,15 @@ static enum stbp_result dream_set_paused(void* opaque, int paused)
   (void)pthread_mutex_lock(&instance->mutex);
   if (instance->state != STBP_STATE_OPEN && instance->state != STBP_STATE_PAUSED)
     result = STBP_ERROR_BAD_STATE;
-  else if (ioctl(instance->video_fd, paused ? VIDEO_FREEZE : VIDEO_CONTINUE, 0) < 0)
-  {
-    dream_log_errno(instance, STBP_LOG_ERROR,
-                    paused ? "VIDEO_FREEZE" : "VIDEO_CONTINUE");
-    result = STBP_ERROR_IO;
-  }
+  else if (paused && instance->state == STBP_STATE_OPEN && !instance->first_packet_logged)
+    /* Kodi pauses while it waits for the first picture of a stream, and a
+     * paused decoder takes no packets. Pause behind the first access unit. */
+    instance->pause_pending = 1;
   else
-    instance->state = paused ? STBP_STATE_PAUSED : STBP_STATE_OPEN;
+  {
+    instance->pause_pending = 0;
+    result = set_paused_locked(instance, paused);
+  }
   instance->last_error = result;
   (void)pthread_mutex_unlock(&instance->mutex);
   return result;
