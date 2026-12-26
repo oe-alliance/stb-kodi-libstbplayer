@@ -1135,10 +1135,12 @@ static enum stbp_result bcm_open(void* opaque,
   stream_type = codec_to_stream_type(stream->codec);
   if (stream_type < 0)
     return STBP_ERROR_UNSUPPORTED;
+#if !STBP_BCM_DVB_H264_UHD
   /* BCM7251S advertises a 4K output surface, but its AVC decoder is limited
    * to HD. Sending UHD H.264 leaves both video and the shared A/V clock stuck. */
   if (stream->codec == STBP_CODEC_H264 && (stream->width > 1920U || stream->height > 1088U))
     return STBP_ERROR_UNSUPPORTED;
+#endif
 #if STBP_BCM_DVB_LIMITED_MPEG4V2
   if ((stream->codec == STBP_CODEC_MPEG4_PART2 ||
        stream->codec == STBP_CODEC_MSMPEG4V3 || stream->codec == STBP_CODEC_DIVX4 ||
