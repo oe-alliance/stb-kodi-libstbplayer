@@ -69,6 +69,7 @@ struct stbp_audio_device
   int media_pts;
 #if STBP_DVB_AUDIO_HISI_PCM_TRACK
   struct stbp_hisi_pcm* pcm;
+  int pcm_master;
 #endif
 };
 
@@ -532,6 +533,22 @@ enum stbp_result stbp_audio_set_paused(struct stbp_audio_device* device, int pau
   return STBP_OK;
 }
 
+#if STBP_DVB_AUDIO_HISI_PCM_TRACK
+/* The gain of the track comes on top of the DVB master, which still has the
+ * volume of Enigma2 or of the last compressed sound. The track has its gain
+ * by now, so this is not heard. */
+static void open_master_volume(struct stbp_audio_device* device)
+{
+  audio_mixer_t mixer = {0};
+  const int fd = open(STBP_DVB_AUDIO_DEVICE, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+
+  if (fd < 0 || ioctl(fd, AUDIO_SET_MIXER, &mixer) < 0 || ioctl(fd, AUDIO_SET_MUTE, 0) < 0)
+    audio_log_errno(device, STBP_LOG_WARNING, "opening the DVB master volume");
+  if (fd >= 0)
+    close(fd);
+}
+#endif
+
 enum stbp_result stbp_audio_set_volume(struct stbp_audio_device* device,
                                        uint32_t left_percent,
                                        uint32_t right_percent)
@@ -545,7 +562,16 @@ enum stbp_result stbp_audio_set_volume(struct stbp_audio_device* device,
     return STBP_ERROR_INVALID_ARGUMENT;
 #if STBP_DVB_AUDIO_HISI_PCM_TRACK
   if (device != NULL && device->pcm != NULL)
-    return stbp_hisi_pcm_volume(device->pcm, left_percent, right_percent);
+  {
+    const enum stbp_result result =
+        stbp_hisi_pcm_volume(device->pcm, left_percent, right_percent);
+    if (result == STBP_OK && !device->pcm_master)
+    {
+      open_master_volume(device);
+      device->pcm_master = 1;
+    }
+    return result;
+  }
 #endif
   if (device->fd < 0)
     return STBP_ERROR_BAD_STATE;
@@ -575,6 +601,7 @@ enum stbp_result stbp_audio_close(struct stbp_audio_device* device)
 #if STBP_DVB_AUDIO_HISI_PCM_TRACK
   stbp_hisi_pcm_close(device->pcm);
   device->pcm = NULL;
+  device->pcm_master = 0;
 #endif
   release_pending(device);
   if (device->fd >= 0)
