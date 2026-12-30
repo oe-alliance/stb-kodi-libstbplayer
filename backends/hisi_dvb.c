@@ -1474,7 +1474,10 @@ static enum stbp_result hisi_get_buffer_state(void* opaque, struct stbp_buffer_s
     state->queued_bytes = (uint32_t)(instance->pending_size - instance->pending_offset);
     state->capacity_bytes = HISI_VIDEO_BUFFER_SIZE;
     state->queued_packets = instance->pending != NULL ? 1U : 0U;
-    state->can_accept_packet = instance->state == STBP_STATE_OPEN &&
+    /* Kodi holds the decoder until it has the first pictures, a paused one
+     * must take packets too. poll() tells when its buffer is full. */
+    state->can_accept_packet = (instance->state == STBP_STATE_OPEN ||
+                                instance->state == STBP_STATE_PAUSED) &&
                                instance->pending == NULL &&
                                dvb_can_accept_packet(instance->video_fd);
     goto done;
