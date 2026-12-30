@@ -222,6 +222,8 @@ enum stbp_result stbp_hisi_pcm_flush(struct stbp_hisi_pcm* pcm)
 enum stbp_result stbp_hisi_pcm_drain(struct stbp_hisi_pcm* pcm)
 {
   const struct timespec interval = {0, 10000000};
+  uint32_t lowest = UINT32_MAX;
+  int constant = 0;
   for (int attempt = 0; attempt < 100; ++attempt)
   {
     uint32_t delay_ms = 0;
@@ -229,6 +231,15 @@ enum stbp_result stbp_hisi_pcm_drain(struct stbp_hisi_pcm* pcm)
     if (rc != 0)
       return pcm_error(pcm, "drain", rc);
     if (delay_ms == 0)
+      return STBP_OK;
+    /* The delay includes the buffer of the sound output, which never runs dry.
+     * The track is empty as soon as the value has stopped falling. */
+    if (delay_ms < lowest)
+    {
+      lowest = delay_ms;
+      constant = 0;
+    }
+    else if (!pcm->paused && ++constant == 5)
       return STBP_OK;
     (void)nanosleep(&interval, NULL);
   }
